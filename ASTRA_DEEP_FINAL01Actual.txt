@@ -1,0 +1,642 @@
+/*
+ * IoT-Based Intelligent Level Crossing System
+ * Integrated with Blynk, ESP32, Dual RFID, Ultrasonic, Servos, GSM, ESP32CAM, 3 OLEDs
+ * Author: Advanced Railway Safety System
+ * Date: 2026
+ */
+
+#define TINY_GSM_MODEM_SIM800
+
+#define BLYNK_TEMPLATE_ID "TMPL2eTz0VC87"
+#define BLYNK_TEMPLATE_NAME "ASTRA_IoT_Based_Level_Crossing_System"
+#define BLYNK_AUTH_TOKEN "DWwcQN0QZWK5w8arXBwFhVBfJYaLrJy3"
+#define BLYNK_PRINT Serial
+
+#define BLYNK_MAX_SENDBYTES 256
+#define TINY_GSM_RX_BUFFER 1024
+
+#include <Wire.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <BlynkSimpleEsp32.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+
+// Email configuration (Gmail SMTP)
+const char* EMAIL_ADDRESS = "danmuskwe1@gmail.com";
+const char* EMAIL_PASSWORD = "qckx ilih kgiq cwhs";  // ← replace with Gmail app password
+const char* SMTP_SERVER = "smtp.gmail.com";
+const int   SMTP_PORT = 587;
+
+char auth[] = BLYNK_AUTH_TOKEN;
+char ssid[] = "Virus";
+char pass[] = "3ng1n33r1ng";
+
+#define APN "ECONET"
+#define ALERT_PHONE_NUMBER "+263784877652"
+
+// RFID pins
+#define SS_PIN_ENTRY 5
+#define SS_PIN_EXIT 33
+#define RST_PIN 32
+#define SCK_PIN 18
+#define MISO_PIN 19
+#define MOSI_PIN 23
+
+// Ultrasonic
+#define TRIG_PIN_1 13
+#define ECHO_PIN_1 34
+#define TRIG_PIN_2 27
+#define ECHO_PIN_2 35
+
+// Servos
+#define SERVO_PIN_1 26
+#define SERVO_PIN_2 25
+
+// Outputs
+#define BUZZER_PIN 14
+#define RED_LED_PIN 12
+#define GREEN_LED_PIN 15
+
+// GSM
+#define GSM_RX 16
+#define GSM_TX 17
+
+// ESP32CAM
+#define CAM_RX 2
+#define CAM_TX 4
+
+// I2C
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+// OLED addresses
+#define OLED_ADDR_1 0x3C
+#define OLED_ADDR_2 0x3D
+#define OLED_ADDR_3 0x3C   // same as 1, different channel
+
+// TCA9548A
+#define TCA9548A_ADDR 0x70
+
+#define DISTANCE_BETWEEN_RFID 0.41
+#define OBSTACLE_THRESHOLD 20
+#define BARRIER_DOWN_ANGLE 90
+#define BARRIER_UP_ANGLE 0
+
+#define BUZZER_BEEP_DURATION 200
+#define HEARTBEAT_INTERVAL 1000
+#define OLED_SCROLL_DELAY 100
+#define PROGRESS_BAR_WIDTH 100
+#define PROGRESS_BAR_HEIGHT 8
+
+MFRC522 rfidEntry(SS_PIN_ENTRY, RST_PIN);
+MFRC522 rfidExit(SS_PIN_EXIT, RST_PIN);
+
+Adafruit_SSD1306 display1(128, 64, &Wire, -1);
+Adafruit_SSD1306 display2(128, 64, &Wire, -1);
+Adafruit_SSD1306 display3(128, 64, &Wire, -1);   // NEW: third OLED for camera
+
+Servo servo1;
+Servo servo2;
+
+enum SystemState {
+  SYSTEM_INIT,
+  SYSTEM_READY,
+  TRAIN_INCOMING,
+  TRAIN_AT_CROSSING,
+  TRAIN_LEAVING,
+  BARRIER_STUCK,
+  OBSTACLE_DETECTED,
+  ERROR_STATE
+};
+
+SystemState currentState = SYSTEM_INIT;
+
+unsigned long entryTime = 0;
+unsigned long exitTime = 0;
+float trainSpeed = 0.0;
+int trainCount = 0;
+unsigned long lastTrainTime = 0;
+unsigned long lastLogTime = 0;
+
+float distance1 = 0;
+float distance2 = 0;
+unsigned long lastUltrasonicRead = 0;
+
+bool buzzerActive = false;
+unsigned long lastBuzzerToggle = 0;
+int beepCount = 0;
+bool isBeeping = false;
+
+unsigned long lastHeartbeatToggle = 0;
+bool heartbeatState = false;
+unsigned long lastRedFlash = 0;
+bool redFlashState = false;
+
+int scrollOffset = 0;
+unsigned long lastScrollUpdate = 0;
+int progressValue = 0;
+unsigned long lastProgressUpdate = 0;
+
+bool gsmInitialized = false;
+unsigned long lastGSMAttempt = 0;
+int gsmRetryCount = 0;
+const int MAX_GSM_RETRIES = 3;
+
+BlynkTimer timer;
+
+// Function prototypes
+void initializeSystem();
+void selectOLEDChannel(uint8_t channel);
+void updateOLED1(String message, int progress);
+void updateOLED2(String message, int progress);
+void updateOLED3(String camResult);
+void updateOLEDAnimations();
+void checkRFIDSensors();
+void readUltrasonicSensors();
+void controlBarriers(bool lower);
+void controlBuzzer(int pattern);
+void controlLEDs(SystemState state);
+void updateBlynkData();
+void sendGSMAlert(String message);
+bool initGSM();
+void sendSMS(String phoneNumber, String message);
+void sendEmailAlert(String subject, String body);
+void handleESP32CAM();
+void checkObstacles();
+float measureDistance(int trigPin, int echoPin);
+
+BLYNK_WRITE(V5) {
+  int val = param.asInt();
+  if (val == 1) {
+    controlBarriers(false);
+    Blynk.virtualWrite(V10, 0);
+  } else if (val == 2) {
+    controlBarriers(true);
+    Blynk.virtualWrite(V10, 1);
+  }
+}
+
+BLYNK_WRITE(V11) {
+  if (param.asInt() == 1) {
+    sendGSMAlert("Manual alert triggered from Blynk app");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n\n=== ASTRA - ADAPTIVE SAFE TRAIN-ROAD AUTOMATION System ===");
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  selectOLEDChannel(0);   // deselect all
+
+  initializeSystem();
+
+  Blynk.begin(auth, ssid, pass);
+
+  timer.setInterval(100L, updateBlynkData);
+  timer.setInterval(500L, checkRFIDSensors);
+  timer.setInterval(200L, readUltrasonicSensors);
+  timer.setInterval(1000L, handleESP32CAM);
+
+  if (initGSM()) {
+    gsmInitialized = true;
+    Serial.println("GSM initialized");
+  } else {
+    Serial.println("Warning: GSM not available");
+  }
+
+  currentState = SYSTEM_READY;
+  controlLEDs(SYSTEM_READY);
+
+  updateOLED1("ASTRA Online&Ready!", 100);
+  updateOLED2("ASTRA Online&Ready!", 100);
+  updateOLED3("Initializing...");
+
+  Blynk.virtualWrite(V2, 1);
+  Blynk.virtualWrite(V12, 1);
+  Blynk.virtualWrite(V10, 0);
+
+  Serial.println("ASTRA Online & Ready!");
+}
+
+void loop() {
+  Blynk.run();
+  timer.run();
+
+  // Buzzer
+  if (buzzerActive && (millis() - lastBuzzerToggle >= BUZZER_BEEP_DURATION)) {
+    lastBuzzerToggle = millis();
+    isBeeping = !isBeeping;
+    digitalWrite(BUZZER_PIN, isBeeping);
+  }
+
+  // Red LED flash during train incoming
+  if (currentState == TRAIN_INCOMING || currentState == TRAIN_AT_CROSSING) {
+    if (millis() - lastRedFlash >= 500) {
+      lastRedFlash = millis();
+      redFlashState = !redFlashState;
+      digitalWrite(RED_LED_PIN, redFlashState);
+    }
+  }
+
+  // Stuck barrier heartbeat
+  if (currentState == BARRIER_STUCK) {
+    if (millis() - lastHeartbeatToggle >= HEARTBEAT_INTERVAL) {
+      lastHeartbeatToggle = millis();
+      heartbeatState = !heartbeatState;
+      digitalWrite(RED_LED_PIN, heartbeatState);
+    }
+  }
+
+  // OLED animations
+  if (millis() - lastScrollUpdate >= OLED_SCROLL_DELAY) {
+    lastScrollUpdate = millis();
+    updateOLEDAnimations();
+  }
+
+  // GSM retry
+  if (!gsmInitialized && (millis() - lastGSMAttempt > 30000)) {
+    lastGSMAttempt = millis();
+    if (gsmRetryCount < MAX_GSM_RETRIES) {
+      if (initGSM()) {
+        gsmInitialized = true;
+        Serial.println("GSM reconnected");
+      }
+      gsmRetryCount++;
+    }
+  }
+}
+
+// ---------------- System Initialization ----------------
+void initializeSystem() {
+  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN);
+  rfidEntry.PCD_Init();
+  rfidExit.PCD_Init();
+
+  if (rfidEntry.PCD_PerformSelfTest()) Serial.println("Entry RFID OK");
+  else Serial.println("Entry RFID fail");
+  if (rfidExit.PCD_PerformSelfTest()) Serial.println("Exit RFID OK");
+  else Serial.println("Exit RFID fail");
+
+  // OLED1 (channel 0, 0x3C)
+  selectOLEDChannel(0);
+  if (display1.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR_1)) {
+    display1.clearDisplay(); display1.display();
+    Serial.println("OLED1 (0x3C) OK");
+  } else Serial.println("OLED1 fail");
+
+  // OLED2 (channel 1, 0x3D)
+  selectOLEDChannel(1);
+  if (display2.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR_2)) {
+    display2.clearDisplay(); display2.display();
+    Serial.println("OLED2 (0x3D) OK");
+  } else Serial.println("OLED2 fail");
+
+  // OLED3 (channel 2, 0x3C) – for camera results
+  selectOLEDChannel(2);
+  if (display3.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR_3)) {
+    display3.clearDisplay(); display3.display();
+    Serial.println("OLED3 (0x3C, ch2) OK");
+  } else Serial.println("OLED3 fail");
+
+  servo1.attach(SERVO_PIN_1);
+  servo2.attach(SERVO_PIN_2);
+  servo1.write(BARRIER_UP_ANGLE);
+  servo2.write(BARRIER_UP_ANGLE);
+
+  pinMode(TRIG_PIN_1, OUTPUT); pinMode(ECHO_PIN_1, INPUT);
+  pinMode(TRIG_PIN_2, OUTPUT); pinMode(ECHO_PIN_2, INPUT);
+  digitalWrite(TRIG_PIN_1, LOW);
+  digitalWrite(TRIG_PIN_2, LOW);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(RED_LED_PIN, LOW);
+  digitalWrite(GREEN_LED_PIN, HIGH);
+
+  Serial1.begin(115200, SERIAL_8N1, CAM_RX, CAM_TX);
+  Serial.println("All hardware initialized");
+}
+
+// ---------------- TCA9548A channel select ----------------
+void selectOLEDChannel(uint8_t channel) {
+  if (channel > 7) return;
+  Wire.beginTransmission(TCA9548A_ADDR);
+  Wire.write(1 << channel);
+  Wire.endTransmission();
+}
+
+// ---------------- OLED Update Functions ----------------
+void updateOLED1(String message, int progress) {
+  selectOLEDChannel(0);
+  display1.clearDisplay();
+  display1.setTextSize(1); display1.setTextColor(SSD1306_WHITE);
+  display1.setCursor(0,0); display1.println("STATUS");
+  display1.drawLine(0,10,128,10,SSD1306_WHITE);
+  display1.setCursor(0,15); display1.setTextSize(2);
+  display1.println(message);
+
+  if (progress >=0 && progress <=100) {
+    display1.drawRect(14,50,PROGRESS_BAR_WIDTH,PROGRESS_BAR_HEIGHT,SSD1306_WHITE);
+    int w = map(progress,0,100,0,PROGRESS_BAR_WIDTH-4);
+    display1.fillRect(16,52,w,PROGRESS_BAR_HEIGHT-4,SSD1306_WHITE);
+  }
+  display1.display();
+}
+
+void updateOLED2(String message, int progress) {
+  selectOLEDChannel(1);
+  display2.clearDisplay();
+  display2.setTextSize(1); display2.setTextColor(SSD1306_WHITE);
+  display2.setCursor(0,0); display2.println("LAST TRAIN");
+  display2.drawLine(0,10,128,10,SSD1306_WHITE);
+  display2.setCursor(0,15);
+  if (lastTrainTime > 0) {
+    unsigned long ago = (millis()-lastTrainTime)/1000;
+    display2.print("Time: "); display2.print(ago); display2.println("s ago");
+  } else display2.println("No trains yet");
+  display2.print("Speed: "); display2.print(trainSpeed,2); display2.println(" m/s");
+  display2.setCursor(0,35); display2.setTextSize(1);
+  display2.println(message);
+
+  if (progress >=0 && progress <=100) {
+    display2.drawRect(14,50,PROGRESS_BAR_WIDTH,PROGRESS_BAR_HEIGHT,SSD1306_WHITE);
+    int w = map(progress,0,100,0,PROGRESS_BAR_WIDTH-4);
+    display2.fillRect(16,52,w,PROGRESS_BAR_HEIGHT-4,SSD1306_WHITE);
+  }
+  display2.display();
+}
+
+// NEW: Third OLED for camera object detection
+void updateOLED3(String camResult) {
+  selectOLEDChannel(2);
+  display3.clearDisplay();
+  display3.setTextSize(1); display3.setTextColor(SSD1306_WHITE);
+  display3.setCursor(0,0); display3.println("CAM DETECTION");
+  display3.drawLine(0,10,128,10,SSD1306_WHITE);
+  display3.setCursor(0,20); display3.setTextSize(2);
+  display3.println(camResult);
+  display3.display();
+}
+
+void updateOLEDAnimations() {
+  scrollOffset++;
+  String msg = "";
+  int prog = 0;
+  switch(currentState) {
+    case SYSTEM_READY: msg = "CLEAR!GO!"; prog = 100; break;
+    case TRAIN_INCOMING: msg = "TRAIN INCOMING!"; prog = constrain(map(millis()-entryTime,0,10000,0,100),0,100); break;
+    case TRAIN_LEAVING: msg = "TRAIN LEAVING!"; prog = constrain(map(millis()-exitTime,0,5000,0,100),0,100); break;
+    case OBSTACLE_DETECTED: msg = "OBSTACLE!"; prog = 0; break;
+    default: msg = "SYSTEM ACTIVE"; prog = 50;
+  }
+  updateOLED1(msg, prog);
+  updateOLED2(msg, prog);
+}
+
+// ---------------- RFID Check ----------------
+void checkRFIDSensors() {
+  if (rfidEntry.PICC_IsNewCardPresent() && rfidEntry.PICC_ReadCardSerial()) {
+    String uid = "";
+    for (byte i=0; i<rfidEntry.uid.size; i++) {
+      if (rfidEntry.uid.uidByte[i] < 0x10) uid += "0";
+      uid += String(rfidEntry.uid.uidByte[i], HEX);
+    }
+    Serial.println("Entry RFID: " + uid);
+
+    if (currentState == SYSTEM_READY || currentState == OBSTACLE_DETECTED) {
+      entryTime = millis();
+      currentState = TRAIN_INCOMING;
+      controlBarriers(true);
+      controlBuzzer(1);
+      controlLEDs(TRAIN_INCOMING);
+      Blynk.virtualWrite(V2,2); Blynk.virtualWrite(V6,1);
+      String sms = "ALERT: Train approaching crossing! Barriers lowered.";
+      sendGSMAlert(sms);
+      sendEmailAlert("Train Approaching", sms);
+    }
+    rfidEntry.PICC_HaltA(); rfidEntry.PCD_StopCrypto1();
+  }
+
+  if (rfidExit.PICC_IsNewCardPresent() && rfidExit.PICC_ReadCardSerial()) {
+    String uid = "";
+    for (byte i=0; i<rfidExit.uid.size; i++) {
+      if (rfidExit.uid.uidByte[i] < 0x10) uid += "0";
+      uid += String(rfidExit.uid.uidByte[i], HEX);
+    }
+    Serial.println("Exit RFID: " + uid);
+
+    if (currentState == TRAIN_INCOMING || currentState == TRAIN_AT_CROSSING) {
+      exitTime = millis();
+      if (entryTime>0 && exitTime>entryTime) {
+        float sec = (exitTime-entryTime)/1000.0;
+        if (sec>0) trainSpeed = DISTANCE_BETWEEN_RFID / sec;
+      }
+      currentState = TRAIN_LEAVING;
+      controlBarriers(false);
+      controlBuzzer(2);
+      controlLEDs(TRAIN_LEAVING);
+      trainCount++; lastTrainTime = millis();
+      Blynk.virtualWrite(V1,trainCount); Blynk.virtualWrite(V2,3);
+      Blynk.virtualWrite(V6,0); Blynk.virtualWrite(V8,trainSpeed);
+      String sms = "Train departed. Speed: " + String(trainSpeed,2) + " m/s. Total: " + String(trainCount);
+      sendGSMAlert(sms);
+      sendEmailAlert("Train Departed", sms);
+      delay(3000);
+      currentState = SYSTEM_READY;
+      controlLEDs(SYSTEM_READY);
+    }
+    rfidExit.PICC_HaltA(); rfidExit.PCD_StopCrypto1();
+  }
+}
+
+// ---------------- Ultrasonic & Obstacles ----------------
+void readUltrasonicSensors() {
+  if (millis()-lastUltrasonicRead >= 100) {
+    lastUltrasonicRead = millis();
+    distance1 = measureDistance(TRIG_PIN_1, ECHO_PIN_1);
+    distance2 = measureDistance(TRIG_PIN_2, ECHO_PIN_2);
+    checkObstacles();
+  }
+}
+
+float measureDistance(int trig, int echo) {
+  digitalWrite(trig, LOW); delayMicroseconds(2);
+  digitalWrite(trig, HIGH); delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  long dur = pulseIn(echo, HIGH, 30000);
+  float dist = dur * 0.034 / 2;
+  if (dist == 0 || dist > 400) return 400;
+  return dist;
+}
+
+void checkObstacles() {
+  if ((distance1>0 && distance1<OBSTACLE_THRESHOLD) || (distance2>0 && distance2<OBSTACLE_THRESHOLD)) {
+    if (currentState != OBSTACLE_DETECTED && currentState != TRAIN_INCOMING && currentState != TRAIN_AT_CROSSING) {
+      currentState = OBSTACLE_DETECTED;
+      controlBuzzer(3);
+      controlLEDs(ERROR_STATE);
+      float m = min(distance1, distance2);
+      Blynk.virtualWrite(V14, m);
+      String sms = "WARNING: Obstacle detected on track! Distance: " + String(m,1) + "cm";
+      sendGSMAlert(sms);
+      sendEmailAlert("Obstacle Alert", sms);
+    }
+  } else {
+    if (currentState == OBSTACLE_DETECTED) {
+      currentState = SYSTEM_READY;
+      controlBuzzer(0);
+      controlLEDs(SYSTEM_READY);
+      Blynk.virtualWrite(V14, 400);
+    }
+  }
+}
+
+// ---------------- Barriers & Indicators ----------------
+void controlBarriers(bool lower) {
+  if (lower) {
+    servo1.write(BARRIER_DOWN_ANGLE); servo2.write(BARRIER_DOWN_ANGLE);
+    Blynk.virtualWrite(V10, 1);
+  } else {
+    servo1.write(BARRIER_UP_ANGLE); servo2.write(BARRIER_UP_ANGLE);
+    Blynk.virtualWrite(V10, 0);
+  }
+}
+
+void controlBuzzer(int pattern) {
+  switch(pattern) {
+    case 0: buzzerActive = false; digitalWrite(BUZZER_PIN, LOW); break;
+    case 1: buzzerActive = true; break;
+    case 2: buzzerActive = false; digitalWrite(BUZZER_PIN, HIGH); delay(1000); digitalWrite(BUZZER_PIN, LOW); break;
+    case 3: buzzerActive = false; for(int i=0; i<3; i++){ digitalWrite(BUZZER_PIN, HIGH); delay(100); digitalWrite(BUZZER_PIN, LOW); delay(100); } break;
+  }
+}
+
+void controlLEDs(SystemState st) {
+  switch(st) {
+    case SYSTEM_READY: digitalWrite(RED_LED_PIN, LOW); digitalWrite(GREEN_LED_PIN, HIGH); break;
+    case TRAIN_INCOMING: case TRAIN_AT_CROSSING: digitalWrite(GREEN_LED_PIN, LOW); break;
+    case TRAIN_LEAVING: digitalWrite(RED_LED_PIN, LOW); digitalWrite(GREEN_LED_PIN, HIGH); break;
+    case OBSTACLE_DETECTED: case ERROR_STATE: digitalWrite(GREEN_LED_PIN, LOW); break;
+  }
+}
+
+// ---------------- GSM Functions ----------------
+bool initGSM() {
+  Serial2.begin(9600, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(1000);
+  Serial2.println("AT");
+  delay(1000);
+  if (Serial2.available()) {
+    String resp = "";
+    while (Serial2.available()) resp += (char)Serial2.read();
+    if (resp.indexOf("OK") >= 0) {
+      Serial2.println("AT+CMGF=1"); delay(500); while(Serial2.available()) Serial2.read();
+      Serial2.println("AT+CSMP=17,167,0,0"); delay(500); while(Serial2.available()) Serial2.read();
+      return true;
+    }
+  }
+  return false;
+}
+
+void sendSMS(String phone, String msg) {
+  if (!gsmInitialized) return;
+  Serial2.print("AT+CMGS=\""); Serial2.print(phone); Serial2.println("\"");
+  delay(1000);
+  Serial2.print(msg);
+  delay(500);
+  Serial2.write(26);
+  delay(1000);
+  while(Serial2.available()) Serial.write(Serial2.read());
+}
+
+void sendEmailAlert(String subject, String body) {
+  if (!gsmInitialized) {
+    Serial.println("GSM not ready – email not sent");
+    return;
+  }
+  // GPRS attach
+  Serial2.println("AT+SAPBR=3,1,\"Contype\",\"GPRS\""); delay(200);
+  Serial2.print("AT+SAPBR=3,1,\"APN\",\""); Serial2.print(APN); Serial2.println("\""); delay(200);
+  Serial2.println("AT+SAPBR=1,1"); delay(2000);
+  while(Serial2.available()) Serial2.read();
+
+  // SMTP configuration
+  Serial2.print("AT+EMAILCID=1"); delay(200); while(Serial2.available()) Serial2.read();
+  Serial2.print("AT+SMTPSRV=\""); Serial2.print(SMTP_SERVER); Serial2.print("\","); Serial2.print(SMTP_PORT); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.print("AT+SMTPAUTH=1,\""); Serial2.print(EMAIL_ADDRESS); Serial2.print("\",\""); Serial2.print(EMAIL_PASSWORD); Serial2.println("\""); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.print("AT+SMTPFROM=\"ASTRA System <alerter@levelcross.com>\""); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.print("AT+SMTPRCPT=0,0,\""); Serial2.print(EMAIL_ADDRESS); Serial2.println("\""); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.print("AT+SMTPSUB=\""); Serial2.print(subject); Serial2.println("\""); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.println("AT+SMTPBODY"); delay(200);
+  while(Serial2.available()) Serial2.read();
+  Serial2.print(body);
+  Serial2.write(26);  // Ctrl+Z to end body
+  delay(3000);
+  Serial.println("Email sent to " + String(EMAIL_ADDRESS));
+}
+
+void sendGSMAlert(String message) {
+  if (gsmInitialized) {
+    sendSMS(ALERT_PHONE_NUMBER, message);
+    Blynk.virtualWrite(V11, 1);
+    delay(500);
+    Blynk.virtualWrite(V11, 0);
+  } else {
+    Serial.println("SMS not sent: " + message);
+  }
+}
+
+// ---------------- ESP32-CAM Handling ----------------
+void handleESP32CAM() {
+  static String camBuffer = "";
+  while (Serial1.available()) {
+    char c = Serial1.read();
+    if (c == '\n') {
+      camBuffer.trim();
+      if (camBuffer.length() > 0) {
+        Serial.println("CAM: " + camBuffer);
+        // Update OLED3 with camera result
+        updateOLED3(camBuffer);
+
+        if (camBuffer.indexOf("TREE_LOG") >= 0) {
+          sendGSMAlert("WARNING: Tree log detected on track by camera!");
+          sendEmailAlert("Tree Log Detected", "Camera identified a tree log on the track.");
+        } else if (camBuffer.indexOf("VOLTAGE_REGULATOR") >= 0) {
+          sendGSMAlert("ALERT: Voltage regulator detected on track by camera!");
+          sendEmailAlert("Foreign Object", "Camera detected a voltage regulator on track.");
+        } else if (camBuffer.indexOf("CLEAR_TRACK") >= 0) {
+          if (currentState == OBSTACLE_DETECTED) {
+            currentState = SYSTEM_READY;
+            controlLEDs(SYSTEM_READY);
+            updateOLED1("CLEAR TRACK!", 100);
+          }
+        }
+      }
+      camBuffer = "";
+    } else {
+      camBuffer += c;
+    }
+  }
+}
+
+// ---------------- Blynk Updates ----------------
+void updateBlynkData() {
+  Blynk.virtualWrite(V1, trainCount);
+  Blynk.virtualWrite(V3, distance1);
+  Blynk.virtualWrite(V8, trainSpeed);
+  Blynk.virtualWrite(V9, distance2);
+  Blynk.virtualWrite(V14, min(distance1, distance2));
+  String log = "State: " + String(currentState) + " | D1: " + String(distance1,1) + "cm | D2: " + String(distance2,1) + "cm | Speed: " + String(trainSpeed,2) + "m/s";
+  Blynk.virtualWrite(V13, log);
+}
